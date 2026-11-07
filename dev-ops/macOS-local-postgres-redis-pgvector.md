@@ -10,11 +10,11 @@
 
 | Component | MacPorts? | Status on this Mac |
 |---|---|---|
-| PostgreSQL 18 | ✅ `postgresql18` + `postgresql18-server` @18.6 | **Installed**, but the database cluster is **not initialised** and the server is **not running** |
-| pgvector | ❌ no port exists | **Built from source** against MacPorts PG18 → v**0.8.7**, verified working |
+| PostgreSQL 18 | ✅ `postgresql18` + `postgresql18-server` @18.6 | **Installed and running** (18.6, `localhost:5432` + socket `/tmp`, starts at boot), cluster initialised 2026-11-07 |
+| pgvector | ❌ no port exists | **Built from source** against MacPorts PG18 → v**0.8.7**, enabled in the `postgres` database, verified working |
 | Redis 7.4 | ✅ `redis7` @7.4.11 (also `redis` @8.8.0, `valkey` @9.1.2) | **Installed and running** (v7.4.11, `localhost:6379`, starts at boot), `redis-cli ping` → `PONG` |
 
-Outstanding work: initialise and start PostgreSQL (§4), set `port select` (§4), and decide whether to keep Postgres.app (§6). Redis is done (§5).
+Outstanding work: decide whether to keep Postgres.app, and whether to tighten `trust` authentication (§6). PostgreSQL (§4) and Redis (§5) are done. MinIO is documented separately in [macOS-local-minio.md](macOS-local-minio.md).
 
 ---
 
@@ -94,15 +94,11 @@ SELECT '[1,2,3]'::vector <-> '[3,1,2]'::vector AS l2_distance;   -- 2.449…
 
 ---
 
-## 4. PostgreSQL 18 — remaining setup
+## 4. PostgreSQL 18 — set up
 
-Current state:
-- Ports `postgresql18 @18.6_0`, `postgresql18-server @18.6_0`, `postgresql_select-18` are active.
-- `/opt/local/var/db/postgresql18/` does **not exist**, so there is no cluster yet.
-- The launchd plist is linked at `/Library/LaunchDaemons/org.macports.postgresql18-server.plist`, but with no data directory the server isn't running.
-- `port select --show postgresql` is `none`, so `psql` etc. aren't on `PATH` (use the full path `/opt/local/lib/postgresql18/bin/`).
+Set up and verified 2026-11-07 with the steps below.
 
-Steps:
+Steps performed:
 ```sh
 # 1. initialise the cluster
 sudo mkdir -p /opt/local/var/db/postgresql18/defaultdb
@@ -115,9 +111,31 @@ sudo port reload postgresql18-server      # or: sudo port load postgresql18-serv
 # 3. put psql/pg_dump/etc. on PATH
 sudo port select --set postgresql postgresql18
 
-# 4. enable pgvector per database
-psql -U postgres -c 'CREATE EXTENSION vector;'
+# 4. enable pgvector per database (done for the `postgres` database)
+psql -h localhost -U postgres -c 'CREATE EXTENSION vector;'
 ```
+
+> `sudo -u postgres initdb` prints `shell-init: error retrieving current directory: getcwd … Permission denied` when it's run from inside your home folder, because the `postgres` user can't read it. It's harmless, and you can avoid it by running `cd /tmp` first.
+
+| Item | Path / value |
+|---|---|
+| Server | PostgreSQL 18.6 (`aarch64-apple-darwin22.6.0`) |
+| Data dir | `/opt/local/var/db/postgresql18/defaultdb` (owned by `postgres`, locale `en_AU.UTF-8`, encoding `UTF8`, data checksums on, timezone `Australia/Melbourne`) |
+| Listening | `listen_addresses = localhost`, port `5432`, Unix socket `/tmp/.s.PGSQL.5432` |
+| Superuser | `postgres`. There's no role named after your macOS user, so always pass `-U postgres` |
+| Auth | `trust` for local socket, `127.0.0.1` and `::1`, so no password is needed (see §6) |
+| Log | `/opt/local/var/log/postgresql18/postgres.log` |
+| launchd plist | `/Library/LaunchDaemons/org.macports.postgresql18-server.plist` (job `org.macports.postgresql18-server`) |
+| Client tools | `psql`, `pg_dump`, etc. on `PATH` via `/opt/local/bin` (`port select postgresql` = `postgresql18`) |
+
+Verification (2026-11-07):
+| Test | Result |
+|---|---|
+| `pg_isready` (TCP and socket) | ✅ accepting connections |
+| launchd job | ✅ `state = running` |
+| `CREATE EXTENSION vector` in `postgres` | ✅ `extversion = 0.8.7` |
+| `'[1,2,3]'::vector <-> '[3,1,2]'::vector` | ✅ `2.449…` |
+| HNSW index + nearest-neighbour ordering (temp table, rolled back) | ✅ correct order |
 
 Run `port notes postgresql18-server` for the port's own notes on paths.
 
@@ -126,8 +144,10 @@ Useful commands:
 |---|---|
 | Stop / disable at boot | `sudo port unload postgresql18-server` |
 | Start / enable at boot | `sudo port load postgresql18-server` |
-| Server log | under the data dir / see `port notes postgresql18-server` |
-| Status | `sudo -u postgres /opt/local/lib/postgresql18/bin/pg_ctl -D /opt/local/var/db/postgresql18/defaultdb status` |
+| Restart | `sudo port reload postgresql18-server` |
+| Server log | `tail -f /opt/local/var/log/postgresql18/postgres.log` |
+| Status | `pg_isready -h localhost` |
+| Create an app database with pgvector | `createdb -h localhost -U postgres mydb && psql -h localhost -U postgres -d mydb -c 'CREATE EXTENSION vector;'` |
 
 ---
 
@@ -166,6 +186,7 @@ Useful commands:
 ## 6. Notes & risks
 
 - **Postgres.app is also present.** Its login helper `com.postgresapp.Postgres2LoginHelper` is registered with launchd. It wasn't running during the check, but if it starts it will compete with MacPorts PostgreSQL for port **5432**. Either remove it or move one server to another port.
+- **`trust` authentication.** `initdb` defaulted to `trust`, so anyone logged in to this Mac can connect as the `postgres` superuser without a password. Only localhost connections are accepted, so nothing on the network can reach it, but any local process can. To tighten it, set a password (`ALTER ROLE postgres PASSWORD '…'`), change `trust` to `scram-sha-256` in `pg_hba.conf` (only readable with `sudo`), then run `sudo port reload postgresql18-server`.
 - **Stale port index.** Run `sudo port selfupdate && sudo port upgrade outdated` to pick up newer patch releases (e.g. of `redis7` or `postgresql18`).
 - **pgvector is outside MacPorts.** `port upgrade` won't update it. Track pgvector releases yourself and rebuild with the `make` commands in §3. A PostgreSQL *major* upgrade requires a rebuild before `CREATE EXTENSION`/`ALTER EXTENSION vector UPDATE` will work.
 - **Upgrading pgvector** in existing databases after a rebuild: `ALTER EXTENSION vector UPDATE;`
