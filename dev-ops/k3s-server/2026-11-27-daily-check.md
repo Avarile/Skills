@@ -29,7 +29,7 @@
 ## Changed since 11-17
 
 - **Resolved:** physical console `tty1` no longer logged in (cleared by the reboot) · pod DNS failures: **0 CoreDNS errors and 0 `EAI_AGAIN` in 48 h** (was 3/24 h) · MinIO `S3Error` down to 1 in 48 h (was 4/24 h) · public port 2222 (Aethermoor) closed and its nftables rule removed.
-- **Still latent: DNS.** `/etc/resolv.conf` is still Tailscale's (`100.100.100.100`, `fd7a:115c:a1e0::53`), and **dhcpcd and Tailscale now fight over it: 1,075 "resolv.conf was trampled" events in 24 h**. Pod DNS works today, but that's luck. The 11-17 fix still applies: `resolv-conf: /etc/k3s-resolv.conf` in the k3s config, or `tailscale set --accept-dns=false` (or stop dhcpcd from writing resolv.conf).
+- **Still latent: DNS.** `/etc/resolv.conf` is still Tailscale's (`100.100.100.100`, `fd7a:115c:a1e0::53`), and **dhcpcd and Tailscale now fight over it: 1,075 "resolv.conf was trampled" events in 24 h**. Pod DNS works today, but that's luck. **→ Root cause found and the k3s side fixed at 03:55: see "Follow-up: DNS root cause and fix" below.**
 - **New host changes (all yours, from the sudo log):** `useradd nebula`, `nebula-install.sh --first` plus 3 upgrade runs, `nebula-import.sh`, `caddy_deploy.sh`, `systemctl disable --now aethermoor`, nftables 2222 rule deleted. **Leftovers to clean up:** user `aethermoor` (uid 987), `/opt/aethermoor`, disabled `/etc/systemd/system/aethermoor.service`.
 - **Disk enumeration swapped at boot:** root is now `nvme0n1p2`, `/mnt/storage` is `nvme1n1p1` (they were the other way round). Mounts are correct, so fstab uses UUIDs. Just keep this in mind for any script that names `/dev/nvmeX` directly.
 
@@ -81,7 +81,58 @@ Pods are flat vs. 11-17: cybernetics 1025 Mi, plane-worker 1018, twenty-worker 7
 
 - **Action:** you ran `sudo systemctl stop nebula` at 03:14:16 EST. It shut down cleanly ("saving the world… saved"). The last run had used 11 h 29 min of CPU in 14 h, with a 411 MB memory peak.
 - **Verified at 03:14:25:** service `inactive`, no process left, 127.0.0.1:8397 closed, `aethermoor.avarile.com` → 502 (expected). CPU temp already **57 °C** (from 64–68). The 1-min load average was still 1.59 only 9 s after the stop, so it hadn't caught up yet; expect it back near 0.25.
-- **Still `enabled`:** Nebula will start again on the next boot. Run `sudo systemctl disable nebula` to keep it off. Before re-enabling, apply the CPU cap from action item 2.
+- **Disabled afterwards:** you also ran `sudo systemctl disable nebula`, so it stays off after a reboot. Before re-enabling it, apply the CPU cap from action item 2.
+- **Re-check at 03:19:** node CPU 354 m (2 %, was 1,122 m), load 0.28 / 0.77 / 1.00 and falling, CPU temp 53–55 °C. Everything else as in the main check.
+
+## Follow-up: DNS root cause and fix (03:55)
+
+**Root cause.** Two programs keep overwriting `/etc/resolv.conf`, the file that lists the server's DNS servers:
+
+- **dhcpcd** writes it every time the router sends an IPv6 update. Its version is `nameserver 192.168.0.1` plus a link-local address, `fe80::d635:1dff:fe18:599c%enp0s31f6`.
+- **Tailscale** writes the file directly (`direct` mode, MagicDNS on). It overwrites dhcpcd's version within about 4 ms with `100.100.100.100` and `fd7a:115c:a1e0::53`, and saves dhcpcd's version as `/etc/resolv.pre-tailscale-backup.conf`.
+- **How often:** a burst every ~3 min, with 3–4 rewrites 3–4 s apart in each. That's ~45 per hour: ~1,080 per day since 11-18, ~830 per day before that. The oldest one in the logs is from **Aug 26**.
+
+**Why dhcpcd rewrites so often: the router's IPv6 keeps changing.** Every ~21 min it announces it is no longer a default router (lifetime 0), then adds itself back (67 times in 24 h). The ISP's address range `2403:4800:39c7:9f00::/56` keeps expiring and being re-added, and both of the server's addresses in it are marked deprecated. This points to unstable IPv6 between the router and the ISP, not a problem on the server.
+
+**Effect on the cluster.** k3s reads `/etc/resolv.conf` once at startup, and that decides where CoreDNS (`dnsPolicy: Default`, `forward . /etc/resolv.conf`) sends outside lookups:
+
+| Boot | What k3s read | Result |
+|---|---|---|
+| 11-14 → 11-24 | Tailscale's version | CoreDNS forwarded to `fd7a:…::53`, which pods can't reach (no IPv6 route). That caused the "network is unreachable" errors and the `EAI_AGAIN imap.gmail.com` failures on 11-17 |
+| 11-24 23:20 | dhcpcd's version (has an `fe80::` address) | k3s refused it and fell back to its own file: `8.8.8.8 2001:4860:4860::8888`. DNS worked, but only because of when the server booted |
+
+On the host itself the file holds dhcpcd's version for only milliseconds at a time, so the damage there is about 4,300 log lines a day.
+
+**Fix applied (by you, 03:55): k3s now uses its own fixed DNS file.**
+
+```bash
+printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' | sudo tee /etc/k3s-resolv.conf
+echo 'resolv-conf: /etc/k3s-resolv.conf' | sudo tee -a /etc/rancher/k3s/config.yaml
+sudo systemctl restart k3s
+kubectl wait --for=condition=Ready node/k8s-micro-server --timeout=120s
+kubectl -n kube-system rollout restart deploy/coredns
+```
+
+Why these choices:
+
+- **Public servers only:** CoreDNS picks one of its upstreams at random for each query. A mix of the router (which resolves LAN names like `k8s-micro-server.modem`) and a public server would give different answers for the same name. The router is also the device with the unstable IPv6.
+- **IPv4 only:** pods have no IPv6 route.
+- **No risk of an upgrade:** the k3s program on disk was unchanged (v1.34.3, 07-04), so the restart didn't upgrade it. `KillMode=process` kept all containers running.
+
+**Verified at 03:56:**
+
+- k3s restarted 03:55:53, node Ready, 37/37 pods Running+Ready, no new restarts.
+- New CoreDNS pod `coredns-c689795f5-r9blt`.
+- Its metrics show queries going to **8.8.8.8 (12) and 1.1.1.1 (7)**. 1.1.1.1 is only in the new file, so the old fallback is no longer used, and there's no traffic to the IPv6 server.
+- 0 upstream health-check failures, 0 errors in the CoreDNS logs.
+- From a pod, 15/15 external names resolved, plus `imap.gmail.com`, `github.com`, `pgvector.infra.svc.cluster.local` and `kubernetes.default.svc.cluster.local`.
+
+**Rollback:** delete the `resolv-conf:` line, restart k3s, then restart CoreDNS. **Don't delete `/etc/k3s-resolv.conf`:** while k3s points at it, Kubernetes can't create new pods without it.
+
+**Still open (host only, doesn't affect pods any more):**
+
+- The rewriting goes on. To stop it, either let dhcpcd own the file with `sudo tailscale set --accept-dns=false` (the server can then no longer look up tailnet names, but Tailscale SSH and tailnet IPs still work), or add `nohook resolv.conf` to `/etc/dhcpcd.conf` so only Tailscale writes it.
+- The router/ISP IPv6 instability is worth looking at separately.
 
 ## Not verifiable without sudo
 
