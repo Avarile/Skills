@@ -1,0 +1,1517 @@
+#!/usr/bin/env python3
+"""k3s-backup: verifiable backup of the databases, the k3s credentials and the
+Caddyfile to a separate disk (/mnt/storage).
+
+Commands (also reachable as `k3s-backup-verify ...` via a symlink):
+
+  k3s-backup run                      take a snapshot, verify it (V1-V3), promote, prune
+  k3s-backup verify [--snapshot ID | --all] [--deep]
+                                      V1 completeness, V2 integrity, V3 format;
+                                      --deep adds V4 restore test + V5 live credential match
+  k3s-backup selftest                 V0: corrupt copies of the newest snapshot and prove
+                                      that every check reports FAIL
+  k3s-backup status                   freshness verdict from status/latest.json (no root needed)
+
+Exit codes: 0 = PASS, 1 = FAIL, 2 = WARN (status only), 3 = usage/preflight error.
+
+Python 3.11+ stdlib only. Must run as root (except `status`, and `--test` mode,
+which is for trying the tool unprivileged: root-only k3s files are skipped).
+"""
+
+import argparse
+import base64
+import datetime as dt
+import fcntl
+import grp
+import gzip
+import hashlib
+import json
+import os
+import secrets as pysecrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+VERSION = "1.0.0"
+CONFIG_PATH = Path("/etc/k3s-backup/config.toml")
+
+DEFAULTS = {
+    "backup_root": "/mnt/storage/k3s-backup",
+    "require_mount": "/mnt/storage",
+    "min_free_pct": 20,
+    "keep_daily": 14,
+    "keep_weekly": 8,
+    "keep_monthly": 6,
+    "keep_failed": 3,
+    "kubectl": ["/usr/local/bin/k3s", "kubectl"],
+    "k3s_bin": "/usr/local/bin/k3s",
+    "caddy_bin": "/usr/bin/caddy",
+    "k3s_server_dir": "/var/lib/rancher/k3s/server",
+    "k3s_etc_files": [
+        "/etc/rancher/k3s/config.yaml",
+        "/etc/rancher/k3s/k3s.yaml",
+        "/etc/rancher/k3s/registries.yaml",
+        "/etc/rancher/node/password",
+        "/etc/k3s-resolv.conf",
+    ],
+    "caddyfile": "/etc/caddy/Caddyfile",
+    "row_tolerance_pct": 1.0,
+    "row_tolerance_abs": 10,
+    "max_age_hours": 26,
+    "max_deep_age_days": 8,
+    "postgres": {"namespace": "infra", "deployment": "pgvector", "container": "pgvector"},
+    "mysql": {"namespace": "infra", "deployment": "mysql", "container": "mysql"},
+    "mongo": {"namespace": "infra", "deployment": "mongo", "container": "mongo"},
+    "restore_test": {"namespace": "backup-verify", "memory": "1536Mi", "cpu": "1", "ready_timeout": 240},
+}
+
+# k3s server files: required ones FAIL V1 when missing; optional ones are copied when present.
+K3S_REQUIRED = [
+    "token",
+    "tls/server-ca.crt", "tls/server-ca.key",
+    "tls/client-ca.crt", "tls/client-ca.key",
+    "tls/request-header-ca.crt", "tls/request-header-ca.key",
+    "tls/service.key",
+    "db/state.db",
+]
+K3S_OPTIONAL_FILES = ["node-token", "agent-token", "encryption-config.json", "encryption-state.json"]
+K3S_TREES = ["tls", "cred"]
+K3S_ETC_REQUIRED = {"/etc/rancher/k3s/config.yaml", "/etc/rancher/k3s/k3s.yaml"}
+# Files that must never change between backup and live (a difference = FAIL in V5).
+K3S_IMMUTABLE = ["token", "tls/server-ca.crt", "tls/server-ca.key", "tls/client-ca.crt",
+                 "tls/client-ca.key", "tls/request-header-ca.crt", "tls/request-header-ca.key",
+                 "tls/service.key"]
+
+PG_SYSTEM = {"template0", "template1"}
+MYSQL_SYSTEM = {"information_schema", "mysql", "performance_schema", "sys"}
+MONGO_SYSTEM = {"admin", "config", "local"}
+MYSQL_SYSTEM_USERS = {"mysql.infoschema", "mysql.session", "mysql.sys", "root"}
+MONGO_ARCHIVE_MAGIC = bytes.fromhex("6de29981")
+
+PASS, WARN, FAIL, SKIP = "PASS", "WARN", "FAIL", "SKIP"
+RANK = {PASS: 0, SKIP: 0, WARN: 1, FAIL: 2}
+
+
+# ───────────────────────────── helpers ─────────────────────────────
+
+def log(msg):
+    print(f"[{dt.datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def utc_id():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def parse_id(sid):
+    return dt.datetime.strptime(sid, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
+
+
+def now_iso():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def sha256_file(path, drop_cache=False):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        if drop_cache:
+            try:
+                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def fsync_tree(root):
+    for p in sorted(Path(root).rglob("*")):
+        if p.is_file():
+            with open(p, "rb") as f:
+                os.fsync(f.fileno())
+                try:
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+
+
+def worst(results):
+    w = PASS
+    for r in results:
+        if RANK[r] > RANK[w]:
+            w = r
+    return w
+
+
+class Check:
+    """Collects findings for one verification level."""
+
+    def __init__(self, level, title):
+        self.level, self.title, self.findings = level, title, []
+
+    def add(self, result, msg):
+        self.findings.append({"result": result, "msg": msg})
+        return result
+
+    def ok(self, msg):
+        return self.add(PASS, msg)
+
+    def warn(self, msg):
+        return self.add(WARN, msg)
+
+    def fail(self, msg):
+        return self.add(FAIL, msg)
+
+    @property
+    def result(self):
+        return worst([f["result"] for f in self.findings]) if self.findings else SKIP
+
+    def to_json(self):
+        bad = [f for f in self.findings if f["result"] in (WARN, FAIL)]
+        return {"level": self.level, "title": self.title, "result": self.result,
+                "checked": len(self.findings), "problems": bad}
+
+    def print(self):
+        bad = [f for f in self.findings if f["result"] in (WARN, FAIL)]
+        log(f"  {self.level} {self.title}: {self.result} ({len(self.findings)} checks, {len(bad)} problems)")
+        for f in bad[:40]:
+            log(f"      {f['result']}: {f['msg']}")
+        if len(bad) > 40:
+            log(f"      … {len(bad) - 40} more")
+
+
+# ───────────────────────────── config ─────────────────────────────
+
+def load_config(path):
+    cfg = json.loads(json.dumps(DEFAULTS))
+    if path and Path(path).exists():
+        with open(path, "rb") as f:
+            user = tomllib.load(f)
+        for k, v in user.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    return cfg
+
+
+# ───────────────────────────── kubernetes ─────────────────────────────
+
+class Kube:
+    def __init__(self, cfg):
+        self.kctl = list(cfg["kubectl"])
+        if not Path(self.kctl[0]).exists() and shutil.which("kubectl"):
+            self.kctl = [shutil.which("kubectl")]
+
+    def run(self, args, timeout=120, stdin=None, check=True, text=True):
+        p = subprocess.run(self.kctl + args, input=stdin, capture_output=True, text=text, timeout=timeout)
+        if check and p.returncode != 0:
+            err = p.stderr if text else p.stderr.decode(errors="replace")
+            raise RuntimeError(f"kubectl {' '.join(args[:4])} failed: {err.strip()[:400]}")
+        return p
+
+    def json(self, args, timeout=120):
+        return json.loads(self.run(args + ["-o", "json"], timeout=timeout).stdout)
+
+    def exec_cmd(self, ns, target, container, script, args=(), interactive=False):
+        cmd = self.kctl + ["exec"] + (["-i"] if interactive else []) + ["-n", ns, target, "-c", container,
+                                                                         "--", "sh", "-c", script, "sh", *args]
+        return cmd
+
+    def sh(self, ns, target, container, script, args=(), timeout=600, stdin_bytes=None, stdin_file=None):
+        """Run a shell script inside a container. Returns (rc, stdout_text, stderr_text)."""
+        cmd = self.exec_cmd(ns, target, container, script, args, interactive=stdin_bytes is not None or stdin_file is not None)
+        if stdin_file is not None:
+            with open(stdin_file, "rb") as f:
+                p = subprocess.run(cmd, stdin=f, capture_output=True, timeout=timeout)
+        else:
+            p = subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
+
+    def sh_to_file(self, ns, target, container, script, out_path, args=(), timeout=1800, compress=False):
+        """Stream a container command's stdout into a file (optionally gzip it on the host)."""
+        cmd = self.exec_cmd(ns, target, container, script, args)
+        with open(out_path, "wb") as raw:
+            if compress:
+                with gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6, mtime=0) as gz:
+                    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    for chunk in iter(lambda: p.stdout.read(1 << 20), b""):
+                        gz.write(chunk)
+                    _, err = p.communicate(timeout=timeout)
+            else:
+                p = subprocess.Popen(cmd, stdout=raw, stderr=subprocess.PIPE)
+                _, err = p.communicate(timeout=timeout)
+        if p.returncode != 0:
+            raise RuntimeError(f"{' '.join(cmd[2:8])}… exited {p.returncode}: {err.decode(errors='replace').strip()[:400]}")
+
+
+# ─────────────────────── database engines (shell snippets) ───────────────────────
+# Credentials are read from the database containers' own environment, so no
+# password ever appears on the host command line.
+
+PG_ENV = 'export PGPASSWORD="$POSTGRES_PASSWORD"; U="${POSTGRES_USER:-postgres}"; H="${PGHOST_OVERRIDE:-}"; '
+PG_LIST = PG_ENV + 'psql -U "$U" ${H:+-h "$H"} -d postgres -Atc "SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY 1"'
+PG_GLOBALS = PG_ENV + 'pg_dumpall -U "$U" --globals-only'
+PG_DUMP = PG_ENV + 'pg_dump -U "$U" -d "$1" -Fc'
+PG_TABLES_SQL = ("SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+                 "WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema') "
+                 "AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' ORDER BY 1")
+PG_PSQL_STDIN = PG_ENV + 'psql -U "$U" ${H:+-h "$H"} -d "$1" -At -v ON_ERROR_STOP=1 -F "|"'
+# Copy the dump into the pod first: pg_restore stops reading stdin early, which hangs kubectl.
+PG_CHECK = ('f=$(mktemp); cat >"$f"; n=$(pg_restore -l "$f" 2>/dev/null | grep -c "TABLE DATA"); '
+            'pg_restore -f /dev/null "$f" 2>/tmp/pgchk.err; rc=$?; echo "tables=$n"; head -c 300 /tmp/pgchk.err; '
+            'rm -f "$f" /tmp/pgchk.err; exit $rc')
+
+MY_ENV = 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; H="${MYSQL_HOST_OVERRIDE:-}"; '
+MY_LIST = MY_ENV + 'mysql -uroot ${H:+-h "$H"} -N -e "SHOW DATABASES"'
+MY_DUMP = MY_ENV + 'mysqldump -uroot --single-transaction --routines --triggers --events "$1"'
+MY_STDIN = MY_ENV + 'mysql -uroot ${H:+-h "$H"} -N -B'
+MY_USERS = MY_ENV + ('mysql -uroot -N -B -e "SELECT CONCAT(QUOTE(user),\'@\',QUOTE(host)) FROM mysql.user '
+                     'WHERE user NOT IN (\'mysql.infoschema\',\'mysql.session\',\'mysql.sys\',\'root\')" | '
+                     'while read -r u; do mysql -uroot -N -B -e "SET SESSION print_identified_with_as_hex=ON; SHOW CREATE USER $u" | sed \'s/$/;/\'; '
+                     'mysql -uroot -N -B -e "SHOW GRANTS FOR $u" | sed \'s/$/;/\'; done')
+
+MG_AUTH = '--username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin'
+MG_HOST = '${MONGO_HOST_OVERRIDE:+--host "$MONGO_HOST_OVERRIDE"}'
+MG_EVAL = f'exec mongosh --quiet {MG_HOST} {MG_AUTH} --eval "$1"'
+MG_DUMP = f'exec mongodump {MG_AUTH} --db "$1" --gzip --archive'
+MG_COUNTS_JS = (
+    "const o={};db.adminCommand({listDatabases:1}).databases.forEach(d=>{"
+    "if(['admin','config','local'].includes(d.name))return;const x=db.getSiblingDB(d.name);o[d.name]={};"
+    "x.getCollectionInfos({type:'collection'}).forEach(c=>{if(c.name.startsWith('system.'))return;"
+    "o[d.name][c.name]=x.getCollection(c.name).countDocuments({})})});print(JSON.stringify(o))")
+MG_LIST_JS = "print(JSON.stringify(db.adminCommand({listDatabases:1}).databases.map(d=>d.name)))"
+
+
+def pg_counts(kube, ns, target, container, db, env_prefix=""):
+    rc, out, err = kube.sh(ns, target, container, env_prefix + PG_PSQL_STDIN, [db], stdin_bytes=PG_TABLES_SQL.encode(), timeout=300)
+    if rc != 0:
+        raise RuntimeError(f"pg table list {db}: {err.strip()[:300]}")
+    tables = [t for t in out.splitlines() if t.strip()]
+    if not tables:
+        return {}
+    sql = "\nUNION ALL\n".join(f"SELECT {pg_literal(t)}, count(*) FROM {t}" for t in tables) + ";"
+    rc, out, err = kube.sh(ns, target, container, env_prefix + PG_PSQL_STDIN, [db], stdin_bytes=sql.encode(), timeout=900)
+    if rc != 0:
+        raise RuntimeError(f"pg counts {db}: {err.strip()[:300]}")
+    res = {}
+    for line in out.splitlines():
+        if "|" in line:
+            name, cnt = line.rsplit("|", 1)
+            res[name] = int(cnt)
+    return res
+
+
+def pg_literal(s):
+    return "'" + s.replace("'", "''") + "'"
+
+
+def mysql_counts(kube, ns, target, container, dbs, env_prefix=""):
+    q = ("SELECT table_schema, table_name FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema IN ("
+         + ",".join(pg_literal(d) for d in dbs) + ") ORDER BY 1,2;")
+    rc, out, err = kube.sh(ns, target, container, env_prefix + MY_STDIN, stdin_bytes=q.encode(), timeout=300)
+    if rc != 0:
+        raise RuntimeError(f"mysql table list: {err.strip()[:300]}")
+    pairs = [l.split("\t") for l in out.splitlines() if "\t" in l]
+    res = {d: {} for d in dbs}
+    if not pairs:
+        return res
+    sql = "\n".join(f"SELECT {pg_literal(s + '.' + t)}, COUNT(*) FROM `{s}`.`{t}`;" for s, t in pairs)
+    rc, out, err = kube.sh(ns, target, container, env_prefix + MY_STDIN, stdin_bytes=sql.encode(), timeout=900)
+    if rc != 0:
+        raise RuntimeError(f"mysql counts: {err.strip()[:300]}")
+    for line in out.splitlines():
+        if "\t" in line:
+            name, cnt = line.rsplit("\t", 1)
+            s, t = name.split(".", 1)
+            res.setdefault(s, {})[t] = int(cnt)
+    return res
+
+
+def mongo_eval_json(kube, ns, target, container, js, env_prefix=""):
+    rc, out, err = kube.sh(ns, target, container, env_prefix + MG_EVAL, [js], timeout=600)
+    if rc != 0:
+        raise RuntimeError(f"mongosh: {err.strip()[:300]}")
+    line = [l for l in out.splitlines() if l.strip().startswith(("{", "["))]
+    if not line:
+        raise RuntimeError(f"mongosh returned no JSON: {out[:200]}")
+    return json.loads(line[-1])
+
+
+# ───────────────────────────── snapshot store ─────────────────────────────
+
+class Store:
+    def __init__(self, cfg, test=False):
+        self.cfg = cfg
+        self.test = test
+        self.root = Path(cfg["backup_root"])
+        self.snaps = self.root / "snapshots"
+        self.status_dir = self.root / "status"
+        try:
+            self.adm_gid = grp.getgrnam("adm").gr_gid
+        except KeyError:
+            self.adm_gid = 0
+
+    def ensure(self):
+        self.snaps.mkdir(parents=True, exist_ok=True)
+        self.status_dir.mkdir(parents=True, exist_ok=True)
+        if os.geteuid() == 0:
+            os.chown(self.root, 0, self.adm_gid)
+            os.chmod(self.root, 0o750)
+            os.chown(self.snaps, 0, self.adm_gid)
+            os.chmod(self.snaps, 0o750)
+            os.chown(self.status_dir, 0, 0)
+        os.chmod(self.status_dir, 0o755)
+
+    def lock(self):
+        self.ensure()
+        fd = os.open(self.root / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.time() + 7200  # e.g. backup + verify timers both catching up after a reboot
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.time() > deadline:
+                    raise SystemExit("another k3s-backup run/verify held the lock for 2 h; giving up")
+                time.sleep(10)
+
+    def list(self):
+        if not self.snaps.exists():
+            return []
+        out = []
+        for p in self.snaps.iterdir():
+            if p.is_dir() and not p.name.startswith("."):
+                try:
+                    parse_id(p.name)
+                    out.append(p.name)
+                except ValueError:
+                    pass
+        return sorted(out)
+
+    def path(self, sid):
+        return self.snaps / sid
+
+    def read_status(self):
+        f = self.status_dir / "latest.json"
+        if f.exists():
+            try:
+                return json.loads(f.read_text())
+            except ValueError:
+                return {}
+        return {}
+
+    def write_status(self, key, value):
+        st = self.read_status()
+        st[key] = value
+        st["updated"] = now_iso()
+        st["snapshots"] = self.list()
+        try:
+            usage = shutil.disk_usage(self.root)
+            st["disk"] = {"free_pct": round(usage.free * 100 / usage.total, 1),
+                          "used_by_backups_bytes": dir_size(self.snaps)}
+        except OSError:
+            pass
+        tmp = self.status_dir / ".latest.json.tmp"
+        tmp.write_text(json.dumps(st, indent=2) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, self.status_dir / "latest.json")
+        with open(self.status_dir / "history.jsonl", "a") as h:
+            h.write(json.dumps({"at": now_iso(), "event": key, **{k: value.get(k) for k in ("snapshot", "result", "duration_s")}}) + "\n")
+        os.chmod(self.status_dir / "history.jsonl", 0o644)
+
+
+def dir_size(p):
+    seen, total = set(), 0
+    for f in Path(p).rglob("*"):
+        try:
+            st = f.lstat()
+        except OSError:
+            continue
+        if f.is_file() and (st.st_dev, st.st_ino) not in seen:
+            seen.add((st.st_dev, st.st_ino))
+            total += st.st_size
+    return total
+
+
+# ───────────────────────────── inventory (live) ─────────────────────────────
+
+def live_inventory(cfg, kube, test):
+    inv = {"taken_at": now_iso()}
+    pg, my, mg = cfg["postgres"], cfg["mysql"], cfg["mongo"]
+    for name, c in (("postgres", pg), ("mysql", my), ("mongo", mg)):
+        d = kube.json(["get", "deploy", "-n", c["namespace"], c["deployment"]])
+        if (d.get("status", {}).get("readyReplicas") or 0) < 1:
+            raise RuntimeError(f"{name}: deployment {c['deployment']} has no ready replicas")
+        c["image"] = d["spec"]["template"]["spec"]["containers"][0]["image"]
+        for ct in d["spec"]["template"]["spec"]["containers"]:
+            if ct["name"] == c["container"]:
+                c["image"] = ct["image"]
+    t = lambda c: f"deploy/{c['deployment']}"
+    rc, out, err = kube.sh(pg["namespace"], t(pg), pg["container"], PG_LIST)
+    if rc:
+        raise RuntimeError(f"postgres db list: {err.strip()}")
+    inv["postgres"] = sorted(x for x in out.split() if x not in PG_SYSTEM)
+    rc, out, err = kube.sh(my["namespace"], t(my), my["container"], MY_LIST)
+    if rc:
+        raise RuntimeError(f"mysql db list: {err.strip()}")
+    inv["mysql"] = sorted(x for x in out.split() if x not in MYSQL_SYSTEM)
+    inv["mongo"] = sorted(x for x in mongo_eval_json(kube, mg["namespace"], t(mg), mg["container"], MG_LIST_JS) if x not in MONGO_SYSTEM)
+    secs = kube.json(["get", "secrets", "-A"])
+    inv["secrets"] = sorted(f"{s['metadata']['namespace']}/{s['metadata']['name']}" for s in secs["items"])
+    inv["images"] = {k: cfg[k]["image"] for k in ("postgres", "mysql", "mongo")}
+    # k3s files
+    sd = Path(cfg["k3s_server_dir"])
+    if test:
+        inv["k3s_server_files"] = None
+    else:
+        files = set()
+        for rel in K3S_REQUIRED + K3S_OPTIONAL_FILES:
+            if (sd / rel).exists():
+                files.add(rel)
+        for tree in K3S_TREES:
+            for p in (sd / tree).rglob("*"):
+                if p.is_file():
+                    files.add(str(p.relative_to(sd)))
+        inv["k3s_server_files"] = sorted(files)
+    inv["k3s_etc_files"] = sorted(f for f in cfg["k3s_etc_files"] if Path(f).exists() and (not test or os.access(f, os.R_OK)))
+    inv["caddyfile"] = Path(cfg["caddyfile"]).exists()
+    return inv
+
+
+# ───────────────────────────── RUN ─────────────────────────────
+
+RESTORE_MD = """# Restore guide (generated by k3s-backup {version}, snapshot {sid})
+
+All commands run on the k3s server as root. `S=/mnt/storage/k3s-backup/snapshots/{sid}`.
+Verify first: `k3s-backup verify --snapshot {sid}`.
+
+## PostgreSQL (deploy/pgvector, namespace infra)
+Roles first (errors for roles that already exist are fine):
+    gunzip -c $S/db/postgres/globals.sql.gz | kubectl exec -i -n infra deploy/pgvector -c pgvector -- \\
+      sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -U "$POSTGRES_USER" -d postgres'
+One database (drops and recreates its objects):
+    kubectl exec -i -n infra deploy/pgvector -c pgvector -- \\
+      sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -U "$POSTGRES_USER" -d <db> --clean --if-exists' < $S/db/postgres/<db>.dump
+(Missing database: `createdb -U "$POSTGRES_USER" <db>` inside the pod first.)
+
+## MySQL (deploy/mysql)
+    kubectl exec -i -n infra deploy/mysql -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -e "CREATE DATABASE IF NOT EXISTS \\`<db>\\`"'
+    gunzip -c $S/db/mysql/<db>.sql.gz | kubectl exec -i -n infra deploy/mysql -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot <db>'
+App users and grants: `gunzip -c $S/db/mysql/users.sql.gz` (review, then pipe into mysql the same way).
+
+## MongoDB (deploy/mongo)
+    kubectl exec -i -n infra deploy/mongo -c mongo -- sh -c 'f=$(mktemp); cat >"$f"; \\
+      mongorestore --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" \\
+      --authenticationDatabase admin --gzip --archive="$f" --drop; rm -f "$f"' < $S/db/mongo/<db>.archive.gz
+
+## One Kubernetes Secret
+    kubectl apply -f $S/k3s/secrets/<namespace>/<name>.json
+
+## Whole k3s server (root disk lost, same or new machine)
+1. Install the same k3s version WITHOUT starting it: `{k3s_version}`
+   (`curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=<version> INSTALL_K3S_SKIP_START=true sh -`).
+2. Restore config: `cp -a $S/k3s/etc/etc/rancher /etc/` and `cp $S/k3s/etc/etc/k3s-resolv.conf /etc/` .
+3. Restore server state:
+       mkdir -p /var/lib/rancher/k3s/server/db
+       cp -a $S/k3s/server/token $S/k3s/server/tls $S/k3s/server/cred /var/lib/rancher/k3s/server/
+       cp $S/k3s/server/db/state.db /var/lib/rancher/k3s/server/db/state.db
+       chmod -R go-rwx /var/lib/rancher/k3s/server
+   The token MUST match: k3s decrypts its bootstrap data in state.db with it.
+4. `systemctl start k3s` → node Ready with the same CAs, ServiceAccount keys and all objects.
+5. Data volumes are NOT in this backup: restore the databases from db/ as above.
+
+## Caddy
+    cp $S/caddy/Caddyfile /etc/caddy/Caddyfile && caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
+"""
+
+
+def cmd_run(cfg, args):
+    test = args.test
+    t0 = time.time()
+    store = Store(cfg, test)
+    preflight(cfg, store, test)
+    lockfd = store.lock()
+    kube = Kube(cfg)
+    # leftovers from a crashed run
+    for p in store.snaps.glob(".incomplete-*"):
+        p.rename(store.snaps / (".failed-" + p.name.split("-", 1)[1]))
+    sid = utc_id()
+    stage = store.snaps / f".incomplete-{sid}"
+    stage.mkdir()
+    log(f"snapshot {sid} → {stage}")
+    manifest = {"tool": "k3s-backup", "version": VERSION, "snapshot": sid, "host": socket.gethostname(),
+                "started": now_iso(), "test_mode": test, "items": {}, "skipped": [], "counts": {}}
+    status_rec = {"snapshot": sid, "result": FAIL, "started": manifest["started"]}
+    try:
+        manifest["k3s_version"] = k3s_version(cfg)
+        log("inventory (live)")
+        inv = live_inventory(cfg, kube, test)
+        manifest["inventory"] = inv
+        backup_databases(cfg, kube, stage, manifest, inv)
+        backup_k3s(cfg, kube, stage, manifest, inv, test)
+        backup_caddy(cfg, stage, manifest)
+        (stage / "RESTORE.md").write_text(RESTORE_MD.format(version=VERSION, sid=sid, k3s_version=manifest["k3s_version"]))
+        manifest["finished"] = now_iso()
+        write_json(stage / "MANIFEST.json", manifest)
+        log("fsync + SHA256SUMS")
+        fsync_tree(stage)
+        write_sums(stage)
+        set_perms(stage)
+        log("verify V1–V3 (read back from disk)")
+        checks = verify_snapshot(cfg, kube, stage, live=True, strict=True)
+        result = worst([c.result for c in checks])
+        write_json(stage / "verify.json", {"at": now_iso(), "mode": "run", "result": result, "checks": [c.to_json() for c in checks]})
+        set_perms(stage)
+        if result == FAIL:
+            stage.rename(store.snaps / f".failed-{sid}")
+            log(f"RESULT FAIL: snapshot kept as .failed-{sid}, nothing pruned")
+        else:
+            final = store.path(sid)
+            stage.rename(final)
+            log(f"RESULT {result}: promoted {final}")
+            pruned = prune(cfg, store)
+            status_rec["pruned"] = pruned
+        status_rec.update({"result": result, "checks": {c.level: c.result for c in checks},
+                           "bytes": dir_size(store.path(sid) if result != FAIL else store.snaps / f".failed-{sid}")})
+    except Exception as e:  # noqa: BLE001 — every failure must land in the status file
+        log(f"ERROR: {e}")
+        status_rec["error"] = str(e)[:1000]
+        if stage.exists():
+            stage.rename(store.snaps / f".failed-{sid}")
+        result = FAIL
+    finally:
+        status_rec["finished"] = now_iso()
+        status_rec["duration_s"] = round(time.time() - t0, 1)
+        store.write_status("last_run", status_rec)
+        if status_rec["result"] != FAIL:
+            store.write_status("last_ok", {"snapshot": sid, "at": status_rec["finished"], "result": status_rec["result"]})
+        prune_failed(cfg, store)
+        os.close(lockfd)
+    return 0 if status_rec["result"] != FAIL else 1
+
+
+def preflight(cfg, store, test):
+    if not test and os.geteuid() != 0:
+        raise SystemExit("k3s-backup must run as root (use --test to try it unprivileged)")
+    if not test:
+        mnt = cfg["require_mount"]
+        if not os.path.ismount(mnt):
+            raise SystemExit(f"{mnt} is not a mounted filesystem; refusing to write backups onto the root disk")
+        if not str(Path(cfg["backup_root"]).resolve()).startswith(str(Path(mnt).resolve()) + "/"):
+            raise SystemExit(f"backup_root {cfg['backup_root']} is not under {mnt}")
+        if os.stat(mnt).st_dev == os.stat("/").st_dev:
+            raise SystemExit(f"{mnt} is on the same device as /")
+    store.ensure()
+    usage = shutil.disk_usage(store.root)
+    free = usage.free * 100 / usage.total
+    if free < cfg["min_free_pct"]:
+        raise SystemExit(f"only {free:.1f}% free on {store.root} (< {cfg['min_free_pct']}%)")
+
+
+def k3s_version(cfg):
+    try:
+        return subprocess.run([cfg["k3s_bin"], "--version"], capture_output=True, text=True, timeout=30).stdout.splitlines()[0]
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def write_json(path, obj):
+    Path(path).write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+
+
+def add_item(manifest, stage, rel, kind, **extra):
+    p = stage / rel
+    manifest["items"][rel] = {"kind": kind, "bytes": p.stat().st_size, **extra}
+
+
+def backup_databases(cfg, kube, stage, manifest, inv):
+    pg, my, mg = cfg["postgres"], cfg["mysql"], cfg["mongo"]
+    counts = {"postgres": {}, "mysql": {}, "mongo": {}}
+    # PostgreSQL
+    d = stage / "db/postgres"
+    d.mkdir(parents=True)
+    log("postgres: globals")
+    kube.sh_to_file(pg["namespace"], f"deploy/{pg['deployment']}", pg["container"], PG_GLOBALS, d / "globals.sql.gz", compress=True)
+    add_item(manifest, stage, "db/postgres/globals.sql.gz", "pg_globals")
+    for db in inv["postgres"]:
+        log(f"postgres: {db}")
+        kube.sh_to_file(pg["namespace"], f"deploy/{pg['deployment']}", pg["container"], PG_DUMP, d / f"{db}.dump", args=[db])
+        counts["postgres"][db] = pg_counts(kube, pg["namespace"], f"deploy/{pg['deployment']}", pg["container"], db)
+        add_item(manifest, stage, f"db/postgres/{db}.dump", "pg_dump", db=db, tables=len(counts["postgres"][db]))
+    # MySQL
+    d = stage / "db/mysql"
+    d.mkdir(parents=True)
+    for db in inv["mysql"]:
+        log(f"mysql: {db}")
+        kube.sh_to_file(my["namespace"], f"deploy/{my['deployment']}", my["container"], MY_DUMP, d / f"{db}.sql.gz", args=[db], compress=True)
+        add_item(manifest, stage, f"db/mysql/{db}.sql.gz", "mysql_dump", db=db)
+    log("mysql: users + grants")
+    kube.sh_to_file(my["namespace"], f"deploy/{my['deployment']}", my["container"], MY_USERS, d / "users.sql.gz", compress=True)
+    add_item(manifest, stage, "db/mysql/users.sql.gz", "mysql_users")
+    counts["mysql"] = mysql_counts(kube, my["namespace"], f"deploy/{my['deployment']}", my["container"], inv["mysql"])
+    for db in inv["mysql"]:
+        manifest["items"][f"db/mysql/{db}.sql.gz"]["tables"] = len(counts["mysql"].get(db, {}))
+    # MongoDB
+    d = stage / "db/mongo"
+    d.mkdir(parents=True)
+    for db in inv["mongo"]:
+        log(f"mongo: {db}")
+        kube.sh_to_file(mg["namespace"], f"deploy/{mg['deployment']}", mg["container"], MG_DUMP, d / f"{db}.archive.gz", args=[db])
+    allc = mongo_eval_json(kube, mg["namespace"], f"deploy/{mg['deployment']}", mg["container"], MG_COUNTS_JS)
+    for db in inv["mongo"]:
+        counts["mongo"][db] = allc.get(db, {})
+        add_item(manifest, stage, f"db/mongo/{db}.archive.gz", "mongo_dump", db=db, collections=len(counts["mongo"][db]))
+    write_json(stage / "db/counts.json", counts)
+    manifest["counts_file"] = "db/counts.json"
+
+
+def clean_secret(s):
+    md = s["metadata"]
+    keep = {k: md[k] for k in ("name", "namespace", "labels", "annotations") if k in md}
+    if "annotations" in keep:
+        keep["annotations"] = {k: v for k, v in keep["annotations"].items()
+                               if k != "kubectl.kubernetes.io/last-applied-configuration"} or None
+        if keep["annotations"] is None:
+            del keep["annotations"]
+    out = {"apiVersion": "v1", "kind": "Secret", "metadata": keep, "type": s.get("type", "Opaque")}
+    for k in ("data", "immutable"):
+        if k in s:
+            out[k] = s[k]
+    return out
+
+
+def secret_digest(s):
+    return sha256_bytes(json.dumps({"type": s.get("type"), "data": s.get("data", {})}, sort_keys=True).encode())
+
+
+def backup_k3s(cfg, kube, stage, manifest, inv, test):
+    # Kubernetes Secrets
+    log("k3s: secrets")
+    secs = kube.json(["get", "secrets", "-A"])
+    digests = {}
+    for s in secs["items"]:
+        ns, name = s["metadata"]["namespace"], s["metadata"]["name"]
+        rel = f"k3s/secrets/{ns}/{name}.json"
+        (stage / rel).parent.mkdir(parents=True, exist_ok=True)
+        write_json(stage / rel, clean_secret(s))
+        digests[f"{ns}/{name}"] = {"digest": secret_digest(s), "resourceVersion": s["metadata"].get("resourceVersion"),
+                                   "keys": sorted((s.get("data") or {}).keys()), "type": s.get("type")}
+        add_item(manifest, stage, rel, "k8s_secret", secret=f"{ns}/{name}")
+    write_json(stage / "k3s/secrets-digests.json", digests)
+    # /etc files
+    log("k3s: /etc files")
+    for f in inv["k3s_etc_files"]:
+        rel = "k3s/etc" + f
+        dst = stage / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        copy_verified(Path(f), dst)
+        add_item(manifest, stage, rel, "k3s_etc", source=f, source_sha256=sha256_file(f))
+    for f in cfg["k3s_etc_files"]:
+        if f not in inv["k3s_etc_files"]:
+            manifest["skipped"].append({"item": f, "reason": "not present" if not Path(f).exists() else "not readable (test mode)"})
+    # server dir
+    sd = Path(cfg["k3s_server_dir"])
+    if test or inv["k3s_server_files"] is None:
+        manifest["skipped"].append({"item": str(sd), "reason": "test mode: root-only k3s server files not copied"})
+        return
+    log("k3s: server token, tls, cred")
+    for rel in inv["k3s_server_files"]:
+        src = sd / rel
+        dst = stage / "k3s/server" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if rel == "db/state.db":
+            log("k3s: state.db (SQLite online backup)")
+            sqlite_backup(src, dst)
+            add_item(manifest, stage, f"k3s/server/{rel}", "k3s_datastore", source=str(src))
+        else:
+            copy_verified(src, dst)
+            add_item(manifest, stage, f"k3s/server/{rel}", "k3s_server", source=str(src),
+                     source_sha256=sha256_file(src), immutable=rel in K3S_IMMUTABLE)
+
+
+def copy_verified(src, dst):
+    shutil.copy2(src, dst, follow_symlinks=True)
+    if sha256_file(src) != sha256_file(dst):
+        raise RuntimeError(f"copy of {src} does not match its source")
+
+
+def sqlite_backup(src, dst):
+    s = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=60)
+    d = sqlite3.connect(dst)
+    try:
+        s.backup(d, pages=4096, sleep=0.05)
+        d.execute("PRAGMA journal_mode=DELETE")
+        d.commit()
+    finally:
+        d.close()
+        s.close()
+    for suffix in ("-wal", "-shm", "-journal"):
+        p = Path(str(dst) + suffix)
+        if p.exists():
+            p.unlink()
+
+
+def backup_caddy(cfg, stage, manifest):
+    src = Path(cfg["caddyfile"])
+    if not src.exists():
+        raise RuntimeError(f"{src} missing")
+    (stage / "caddy").mkdir()
+    copy_verified(src, stage / "caddy/Caddyfile")
+    add_item(manifest, stage, "caddy/Caddyfile", "caddyfile", source=str(src), source_sha256=sha256_file(src))
+
+
+def write_sums(stage):
+    lines = []
+    for p in sorted(stage.rglob("*")):
+        if p.is_file() and p.name not in ("SHA256SUMS", "verify.json"):
+            lines.append(f"{sha256_file(p, drop_cache=True)}  {p.relative_to(stage)}")
+    (stage / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+
+
+def set_perms(stage):
+    if os.geteuid() != 0:
+        return
+    gid = grp.getgrnam("adm").gr_gid
+    for p in [stage] + sorted(stage.rglob("*")):
+        rel = p.relative_to(stage)
+        secret = rel.parts[:1] in (("k3s",),)
+        os.chown(p, 0, 0 if secret else gid, follow_symlinks=False)
+        if p.is_dir():
+            os.chmod(p, 0o700 if secret else 0o750)
+        else:
+            os.chmod(p, 0o600 if secret else 0o640)
+
+
+# ───────────────────────────── prune ─────────────────────────────
+
+def prune(cfg, store):
+    snaps = store.list()  # only promoted (= verified) snapshots
+    if not snaps:
+        return []
+    keep = set(snaps[-cfg["keep_daily"]:])
+    keep.add(snaps[-1])
+    weekly, monthly = {}, {}
+    for s in snaps:
+        t = parse_id(s)
+        weekly[t.isocalendar()[:2]] = s       # newest snapshot of each ISO week
+        monthly[(t.year, t.month)] = s       # newest snapshot of each month
+    keep.update(sorted(weekly.values())[-cfg["keep_weekly"]:])
+    keep.update(sorted(monthly.values())[-cfg["keep_monthly"]:])
+    pruned = []
+    for s in snaps:
+        if s not in keep:
+            shutil.rmtree(store.path(s))
+            pruned.append(s)
+            log(f"pruned {s}")
+    return pruned
+
+
+def prune_failed(cfg, store):
+    failed = sorted(store.snaps.glob(".failed-*"))
+    for p in failed[:-cfg["keep_failed"]] if cfg["keep_failed"] else failed:
+        shutil.rmtree(p, ignore_errors=True)
+
+
+# ───────────────────────────── VERIFY ─────────────────────────────
+
+def read_sums(snap):
+    f = snap / "SHA256SUMS"
+    out = {}
+    if f.exists():
+        for line in f.read_text().splitlines():
+            if "  " in line:
+                h, rel = line.split("  ", 1)
+                out[rel] = h
+    return out
+
+
+def verify_snapshot(cfg, kube, snap, live=False, live_ref=None, strict=False, deep=False):
+    snap = Path(snap)
+    checks = []
+    try:
+        manifest = json.loads((snap / "MANIFEST.json").read_text())
+    except Exception as e:  # noqa: BLE001
+        c = Check("V1", "completeness")
+        c.fail(f"MANIFEST.json unreadable: {e}")
+        return [c]
+    checks.append(v1_completeness(cfg, kube, snap, manifest, live, live_ref, strict))
+    checks.append(v2_integrity(snap))
+    checks.append(v3_format(cfg, kube, snap, manifest))
+    if deep:
+        checks.append(v4_restore(cfg, kube, snap, manifest))
+        checks.append(v5_live_match(cfg, kube, snap, manifest))
+    return checks
+
+
+def v1_completeness(cfg, kube, snap, manifest, live, live_ref=None, strict=False):
+    """live_ref: reference inventory (default: take a fresh live one). strict: uncovered items FAIL, else WARN."""
+    c = Check("V1", "completeness")
+    items = manifest.get("items", {})
+    inv = manifest.get("inventory", {})
+    # every manifest item present and non-empty
+    for rel, meta in items.items():
+        p = snap / rel
+        if not p.is_file():
+            c.fail(f"missing file {rel}")
+        elif p.stat().st_size == 0 and meta["kind"] not in ("mysql_users",):
+            c.fail(f"empty file {rel}")
+        else:
+            c.ok(rel)
+    # every inventoried thing has an artifact
+    expect = []
+    expect += [f"db/postgres/{d}.dump" for d in inv.get("postgres", [])] + ["db/postgres/globals.sql.gz"]
+    expect += [f"db/mysql/{d}.sql.gz" for d in inv.get("mysql", [])] + ["db/mysql/users.sql.gz"]
+    expect += [f"db/mongo/{d}.archive.gz" for d in inv.get("mongo", [])]
+    expect += [f"k3s/secrets/{s}.json" for s in inv.get("secrets", [])]
+    expect += ["k3s/etc" + f for f in inv.get("k3s_etc_files", [])]
+    expect += ["caddy/Caddyfile", "db/counts.json", "k3s/secrets-digests.json", "RESTORE.md"]
+    sf = inv.get("k3s_server_files")
+    if sf is not None:
+        expect += [f"k3s/server/{r}" for r in sf]
+        for r in K3S_REQUIRED:
+            if r not in sf:
+                c.fail(f"required k3s file was not present on the server at backup time: {r}")
+    elif not manifest.get("test_mode"):
+        c.fail("k3s server files were not backed up")
+    for f in K3S_ETC_REQUIRED:
+        if f not in inv.get("k3s_etc_files", []) and not manifest.get("test_mode"):
+            c.fail(f"required k3s config missing: {f}")
+    for rel in expect:
+        if not (snap / rel).is_file():
+            c.fail(f"inventory item has no artifact: {rel}")
+    if not inv.get("postgres") or not inv.get("mysql") or not inv.get("mongo") or not inv.get("secrets"):
+        c.fail("inventory is empty for at least one engine/secrets (suspicious)")
+    # live comparison: anything that exists now but is not covered?
+    if live:
+        try:
+            now = live_ref or live_inventory(cfg, kube, manifest.get("test_mode", False))
+        except Exception as e:  # noqa: BLE001
+            c.fail(f"live inventory failed: {e}")
+            return c
+        sev = c.fail if strict else c.warn  # during `run` a fresh inventory is taken minutes later → FAIL
+        for key in ("postgres", "mysql", "mongo", "secrets"):
+            new = sorted(set(now.get(key, [])) - set(inv.get(key, [])))
+            gone = sorted(set(inv.get(key, [])) - set(now.get(key, [])))
+            for n in new:
+                sev(f"{key}: '{n}' exists live but is not in this snapshot")
+            for g in gone:
+                c.warn(f"{key}: '{g}' is in the snapshot but no longer exists live")
+            if not new:
+                c.ok(f"{key}: all {len(now.get(key, []))} live items covered")
+        if now.get("k3s_server_files") is not None and inv.get("k3s_server_files") is not None:
+            for n in sorted(set(now["k3s_server_files"]) - set(inv["k3s_server_files"])):
+                sev(f"k3s server file '{n}' exists live but is not in this snapshot")
+    return c
+
+
+def v2_integrity(snap):
+    c = Check("V2", "integrity (sha256, read back from disk)")
+    sums = read_sums(snap)
+    if not sums:
+        c.fail("SHA256SUMS missing or empty")
+        return c
+    on_disk = {str(p.relative_to(snap)) for p in snap.rglob("*") if p.is_file()} - {"SHA256SUMS", "verify.json"}
+    for rel in sorted(on_disk - set(sums)):
+        c.fail(f"file not listed in SHA256SUMS: {rel}")
+    for rel, h in sorted(sums.items()):
+        p = snap / rel
+        if not p.is_file():
+            c.fail(f"listed but missing: {rel}")
+            continue
+        got = sha256_file(p, drop_cache=True)
+        if got != h:
+            c.fail(f"checksum mismatch: {rel}")
+        else:
+            c.ok(rel)
+    return c
+
+
+def gzip_full_read(path):
+    n = 0
+    with gzip.open(path, "rb") as g:
+        first = g.read(4)
+        n += len(first)
+        last = b""
+        for chunk in iter(lambda: g.read(1 << 20), b""):
+            n += len(chunk)
+            last = (last + chunk)[-4096:]
+    return first, last, n
+
+
+def v3_format(cfg, kube, snap, manifest):
+    c = Check("V3", "format validity")
+    items = manifest.get("items", {})
+    pg = cfg["postgres"]
+    for rel, meta in sorted(items.items()):
+        p = snap / rel
+        if not p.is_file():
+            continue  # V1 reports it
+        kind = meta["kind"]
+        try:
+            if kind == "pg_dump":
+                rc, out, err = kube.sh(pg["namespace"], f"deploy/{pg['deployment']}", pg["container"], PG_CHECK,
+                                       stdin_file=p, timeout=1800)
+                tables = next((int(l.split("=")[1]) for l in out.splitlines() if l.startswith("tables=")), -1)
+                if rc != 0:
+                    c.fail(f"{rel}: pg_restore cannot read it ({(out + err).strip().splitlines()[-1][:200]})")
+                elif tables != meta.get("tables", tables):
+                    c.fail(f"{rel}: {tables} TABLE DATA entries, expected {meta.get('tables')}")
+                else:
+                    c.ok(f"{rel}: readable, {tables} tables")
+            elif kind in ("pg_globals", "mysql_users"):
+                gzip_full_read(p)
+                c.ok(f"{rel}: gzip OK")
+            elif kind == "mysql_dump":
+                _, last, _ = gzip_full_read(p)
+                if b"-- Dump completed" not in last:
+                    c.fail(f"{rel}: no '-- Dump completed' trailer (dump truncated)")
+                else:
+                    c.ok(f"{rel}: gzip OK, complete")
+            elif kind == "mongo_dump":
+                first, _, n = gzip_full_read(p)
+                if first != MONGO_ARCHIVE_MAGIC:
+                    c.fail(f"{rel}: not a mongodump archive (magic {first.hex()})")
+                else:
+                    c.ok(f"{rel}: gzip OK, archive header OK ({n} bytes)")
+            elif kind == "k8s_secret":
+                s = json.loads(p.read_text())
+                if s.get("kind") != "Secret" or "metadata" not in s:
+                    c.fail(f"{rel}: not a Secret object")
+                else:
+                    for k, v in (s.get("data") or {}).items():
+                        base64.b64decode(v, validate=True)
+                    c.ok(f"{rel}: valid Secret")
+            elif kind == "k3s_datastore":
+                v3_state_db(c, p, manifest)
+            elif kind in ("k3s_server", "k3s_etc"):
+                v3_k3s_file(c, snap, rel, p)
+            elif kind == "caddyfile":
+                caddy = cfg["caddy_bin"]
+                if Path(caddy).exists():
+                    r = subprocess.run([caddy, "adapt", "--config", str(p), "--adapter", "caddyfile"],
+                                       capture_output=True, text=True, timeout=60)
+                    if r.returncode != 0:
+                        c.fail(f"{rel}: caddy adapt failed: {r.stderr.strip()[-200:]}")
+                    else:
+                        c.ok(f"{rel}: caddy adapt OK")
+                else:
+                    c.warn(f"{rel}: caddy binary not found, not validated")
+        except Exception as e:  # noqa: BLE001
+            c.fail(f"{rel}: {type(e).__name__}: {str(e)[:200]}")
+    # counts file
+    try:
+        json.loads((snap / "db/counts.json").read_text())
+        c.ok("db/counts.json parses")
+    except Exception as e:  # noqa: BLE001
+        c.fail(f"db/counts.json: {e}")
+    return c
+
+
+def v3_state_db(c, p, manifest):
+    con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    try:
+        r = con.execute("PRAGMA integrity_check").fetchone()[0]
+        if r != "ok":
+            c.fail(f"state.db integrity_check: {r[:200]}")
+            return
+        tables = {t[0] for t in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "kine" not in tables:
+            c.fail(f"state.db has no 'kine' table (tables: {sorted(tables)[:10]})")
+            return
+        rows = con.execute(
+            "SELECT k.name FROM kine k JOIN (SELECT name, MAX(id) AS id FROM kine WHERE name LIKE '/registry/secrets/%' GROUP BY name) m "
+            "ON k.id = m.id WHERE k.deleted = 0").fetchall()
+        in_db = {r[0].removeprefix("/registry/secrets/") for r in rows}
+        exported = set(manifest.get("inventory", {}).get("secrets", []))
+        missing = exported - in_db
+        if not in_db:
+            c.fail("state.db contains no live Secrets")
+        elif len(missing) > 2:
+            c.fail(f"state.db lacks {len(missing)} exported Secrets: {sorted(missing)[:5]}")
+        elif missing:
+            c.warn(f"state.db lacks {sorted(missing)} (changed between datastore copy and export)")
+        else:
+            c.ok(f"state.db: integrity ok, {len(in_db)} Secrets match the export")
+    finally:
+        con.close()
+
+
+def v3_k3s_file(c, snap, rel, p):
+    if p.stat().st_size == 0:
+        c.fail(f"{rel}: empty")
+        return
+    if rel.endswith(".crt"):
+        r = subprocess.run(["openssl", "x509", "-noout", "-in", str(p), "-enddate"], capture_output=True, text=True)
+        if r.returncode != 0:
+            c.fail(f"{rel}: not a valid certificate")
+            return
+        key = Path(str(p)[:-4] + ".key")
+        if key.exists():
+            a = subprocess.run(["openssl", "x509", "-noout", "-pubkey", "-in", str(p)], capture_output=True, text=True).stdout
+            b = subprocess.run(["openssl", "pkey", "-pubout", "-in", str(key)], capture_output=True, text=True).stdout
+            if a.strip() != b.strip():
+                c.fail(f"{rel}: certificate does not match {key.name}")
+                return
+        c.ok(f"{rel}: certificate OK ({r.stdout.strip()})")
+    elif rel.endswith(".key"):
+        r = subprocess.run(["openssl", "pkey", "-noout", "-in", str(p)], capture_output=True, text=True)
+        if r.returncode != 0:
+            c.fail(f"{rel}: not a valid private key")
+        else:
+            c.ok(f"{rel}: key OK")
+    else:
+        c.ok(f"{rel}: present")
+
+
+# ───────────────────────────── V4 restore test ─────────────────────────────
+
+def compare_counts(c, label, expected, got, cfg):
+    tol_pct, tol_abs = cfg["row_tolerance_pct"], cfg["row_tolerance_abs"]
+    missing = sorted(set(expected) - set(got))
+    extra = sorted(set(got) - set(expected))
+    for t in missing:
+        c.fail(f"{label}: table/collection {t} missing after restore")
+    for t in extra:
+        c.warn(f"{label}: unexpected table/collection {t} after restore")
+    drift = 0
+    for t in sorted(set(expected) & set(got)):
+        e, g = expected[t], got[t]
+        if e != g:
+            diff = abs(e - g)
+            if diff > max(tol_abs, e * tol_pct / 100):
+                c.fail(f"{label}.{t}: {g} rows restored, {e} counted at backup time")
+            else:
+                drift += 1
+    if drift:
+        c.warn(f"{label}: {drift} tables differ within tolerance (live writes during the dump)")
+    if not missing:
+        c.ok(f"{label}: {len(expected)} tables/collections restored")
+
+
+def v4_restore(cfg, kube, snap, manifest):
+    c = Check("V4", "restore test (throwaway pods)")
+    rt = cfg["restore_test"]
+    ns = rt["namespace"]
+    counts = json.loads((snap / "db/counts.json").read_text())
+    images = manifest.get("inventory", {}).get("images", {})
+    try:
+        kube.run(["delete", "namespace", ns, "--ignore-not-found", "--wait=true"], timeout=300)
+        kube.run(["create", "namespace", ns])
+        kube.run(["label", "namespace", ns, "app.kubernetes.io/managed-by=k3s-backup"])
+        kube.run(["apply", "-n", ns, "-f", "-"], stdin=json.dumps({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "deny-all"}, "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}}))
+        v4_postgres(c, cfg, kube, ns, snap, manifest, counts.get("postgres", {}), images.get("postgres"))
+        v4_mysql(c, cfg, kube, ns, snap, manifest, counts.get("mysql", {}), images.get("mysql"))
+        v4_mongo(c, cfg, kube, ns, snap, manifest, counts.get("mongo", {}), images.get("mongo"))
+    except Exception as e:  # noqa: BLE001
+        c.fail(f"restore test aborted: {type(e).__name__}: {str(e)[:300]}")
+    finally:
+        try:
+            kube.run(["delete", "namespace", ns, "--wait=false"], timeout=120, check=False)
+        except Exception:  # noqa: BLE001
+            pass
+    return c
+
+
+def scratch_pod(kube, ns, name, image, env, mount, cfg):
+    rt = cfg["restore_test"]
+    spec = {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": name, "labels": {"app": name}},
+        "spec": {
+            "restartPolicy": "Never", "terminationGracePeriodSeconds": 5, "enableServiceLinks": False,
+            "automountServiceAccountToken": False,
+            "containers": [{
+                "name": "db", "image": image, "imagePullPolicy": "IfNotPresent",
+                "env": [{"name": k, "value": v} for k, v in env.items()],
+                "resources": {"limits": {"memory": rt["memory"], "cpu": rt["cpu"]},
+                              "requests": {"memory": "256Mi", "cpu": "100m"}},
+                "volumeMounts": [{"name": "data", "mountPath": mount}, {"name": "tmp", "mountPath": "/tmp"}],
+            }],
+            "volumes": [{"name": "data", "emptyDir": {}}, {"name": "tmp", "emptyDir": {}}],
+        },
+    }
+    kube.run(["apply", "-n", ns, "-f", "-"], stdin=json.dumps(spec))
+    kube.run(["wait", "-n", ns, f"pod/{name}", "--for=condition=Ready", f"--timeout={rt['ready_timeout']}s"],
+             timeout=rt["ready_timeout"] + 30)
+
+
+def wait_db(kube, ns, pod, script, timeout):
+    # Connect via the pod IP: the image's init phase only listens on localhost/socket,
+    # so success here means the final server is up.
+    end = time.time() + timeout
+    while time.time() < end:
+        rc, _, _ = kube.sh(ns, f"pod/{pod}", "db", 'IP=$(hostname -i | cut -d" " -f1); ' + script, timeout=30)
+        if rc == 0:
+            return
+        time.sleep(3)
+    raise RuntimeError(f"{pod}: database did not become ready in {timeout}s")
+
+
+def v4_postgres(c, cfg, kube, ns, snap, manifest, counts, image):
+    pw = pysecrets.token_hex(16)
+    scratch_pod(kube, ns, "verify-postgres", image, {"POSTGRES_PASSWORD": pw, "POSTGRES_USER": "postgres"},
+                "/var/lib/postgresql/data", cfg)
+    pod = "pod/verify-postgres"
+    wait_db(kube, ns, "verify-postgres", 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$IP" -U postgres -Atc "select 1"', cfg["restore_test"]["ready_timeout"])
+    env = 'export PGHOST_OVERRIDE=$(hostname -i | cut -d" " -f1); '
+    rc, out, err = kube.sh(ns, pod, "db", 'f=$(mktemp); cat > "$f"; gunzip -c "$f" | PGPASSWORD="$POSTGRES_PASSWORD" psql -U postgres -d postgres -q 2>&1 | grep -v "already exists" | grep -i error; rm -f "$f"; true',
+                           stdin_file=snap / "db/postgres/globals.sql.gz")
+    if out.strip():
+        c.warn(f"postgres globals: {out.strip()[:200]}")
+    for db, exp in sorted(counts.items()):
+        rel = f"db/postgres/{db}.dump"
+        if db != "postgres":
+            kube.sh(ns, pod, "db", 'PGPASSWORD="$POSTGRES_PASSWORD" createdb -U postgres "$1"', [db])
+        rc, out, err = kube.sh(ns, pod, "db",
+                               'f=$(mktemp); cat > "$f"; PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -U postgres -d "$1" "$f" 2>/tmp/e; rc=$?; '
+                               'grep -E "^pg_restore: error" /tmp/e | head -5; grep -E "errors ignored" /tmp/e; rm -f "$f"; exit $rc',
+                               [db], stdin_file=snap / rel, timeout=1800)
+        if rc != 0:
+            c.fail(f"postgres {db}: pg_restore exited {rc}: {out.strip()[:300]}")
+        got = pg_counts(kube, ns, pod, "db", db, env_prefix='export POSTGRES_USER=postgres; ')
+        compare_counts(c, f"postgres {db}", exp, got, cfg)
+    kube.run(["delete", "pod", "-n", ns, "verify-postgres", "--wait=true"], timeout=120, check=False)
+
+
+def v4_mysql(c, cfg, kube, ns, snap, manifest, counts, image):
+    pw = pysecrets.token_hex(16)
+    scratch_pod(kube, ns, "verify-mysql", image, {"MYSQL_ROOT_PASSWORD": pw}, "/var/lib/mysql", cfg)
+    pod = "pod/verify-mysql"
+    wait_db(kube, ns, "verify-mysql", 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -h "$IP" -e "select 1"', cfg["restore_test"]["ready_timeout"])
+    for db in sorted(counts):
+        rc, out, err = kube.sh(ns, pod, "db",
+                               'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; mysql -uroot -e "CREATE DATABASE \\`$1\\`" && '
+                               'f=$(mktemp); cat > "$f"; gunzip -c "$f" | mysql -uroot "$1"; rc=$?; rm -f "$f"; exit $rc',
+                               [db], stdin_file=snap / f"db/mysql/{db}.sql.gz", timeout=1800)
+        if rc != 0:
+            c.fail(f"mysql {db}: restore exited {rc}: {(out + err).strip()[:300]}")
+    got = mysql_counts(kube, ns, pod, "db", sorted(counts))
+    for db, exp in sorted(counts.items()):
+        compare_counts(c, f"mysql {db}", exp, got.get(db, {}), cfg)
+    kube.run(["delete", "pod", "-n", ns, "verify-mysql", "--wait=true"], timeout=120, check=False)
+
+
+def v4_mongo(c, cfg, kube, ns, snap, manifest, counts, image):
+    pw = pysecrets.token_hex(16)
+    scratch_pod(kube, ns, "verify-mongo", image, {"MONGO_INITDB_ROOT_USERNAME": "root", "MONGO_INITDB_ROOT_PASSWORD": pw},
+                "/data/db", cfg)
+    pod = "pod/verify-mongo"
+    wait_db(kube, ns, "verify-mongo", f'mongosh --quiet --host "$IP" {MG_AUTH} --eval "db.runCommand({{ping:1}}).ok"', cfg["restore_test"]["ready_timeout"])
+    for db in sorted(counts):
+        rc, out, err = kube.sh(ns, pod, "db",
+                               f'f=$(mktemp); cat > "$f"; mongorestore {MG_AUTH} --gzip --archive="$f" >/tmp/o 2>&1; rc=$?; '
+                               'grep -E "document\\(s\\) restored|error|Failed" /tmp/o | tail -2; rm -f "$f"; exit $rc',
+                               stdin_file=snap / f"db/mongo/{db}.archive.gz", timeout=1800)
+        if rc != 0:
+            c.fail(f"mongo {db}: mongorestore exited {rc}: {out.strip()[:300]}")
+    got = mongo_eval_json(kube, ns, pod, "db", MG_COUNTS_JS)
+    for db, exp in sorted(counts.items()):
+        compare_counts(c, f"mongo {db}", exp, got.get(db, {}), cfg)
+    kube.run(["delete", "pod", "-n", ns, "verify-mongo", "--wait=true"], timeout=120, check=False)
+
+
+# ───────────────────────────── V5 live credential match ─────────────────────────────
+
+def v5_live_match(cfg, kube, snap, manifest):
+    c = Check("V5", "credentials match live")
+    try:
+        saved = json.loads((snap / "k3s/secrets-digests.json").read_text())
+    except Exception as e:  # noqa: BLE001
+        c.fail(f"secrets-digests.json: {e}")
+        return c
+    live = {f"{s['metadata']['namespace']}/{s['metadata']['name']}": s for s in kube.json(["get", "secrets", "-A"])["items"]}
+    for key, meta in sorted(saved.items()):
+        # the exported file must match the digest recorded at backup time
+        f = snap / f"k3s/secrets/{key}.json"
+        if f.is_file():
+            exported = json.loads(f.read_text())
+            if secret_digest(exported) != meta["digest"]:
+                c.fail(f"secret {key}: exported file does not match its recorded digest")
+                continue
+        s = live.get(key)
+        if s is None:
+            c.warn(f"secret {key}: deleted since the backup")
+        elif secret_digest(s) == meta["digest"]:
+            c.ok(f"secret {key}")
+        elif s["metadata"].get("resourceVersion") != meta["resourceVersion"]:
+            c.warn(f"secret {key}: changed since the backup (rotated or redeployed)")
+        else:
+            c.fail(f"secret {key}: same resourceVersion but different value; the backup is wrong")
+    for key in sorted(set(live) - set(saved)):
+        c.warn(f"secret {key}: created after the backup")
+    for rel, meta in sorted(manifest.get("items", {}).items()):
+        if meta["kind"] not in ("k3s_server", "k3s_etc", "caddyfile"):
+            continue
+        src = Path(meta["source"])
+        p = snap / rel
+        if not p.is_file():
+            continue
+        if sha256_file(p) != meta.get("source_sha256"):
+            c.fail(f"{rel}: differs from the source digest recorded at backup time")
+            continue
+        if not src.exists() or not os.access(src, os.R_OK):
+            c.warn(f"{rel}: live {src} not readable, not compared")
+            continue
+        if sha256_file(src) == meta["source_sha256"]:
+            c.ok(f"{rel} matches live")
+        elif meta.get("immutable"):
+            c.fail(f"{rel}: differs from live {src}, but this file never changes (CA/token/SA key)")
+        else:
+            c.warn(f"{rel}: live {src} changed since the backup")
+    return c
+
+
+def cmd_verify(cfg, args):
+    test = args.test
+    if not test and os.geteuid() != 0:
+        raise SystemExit("k3s-backup verify must run as root (use --test for an unprivileged trial)")
+    store = Store(cfg, test)
+    lockfd = store.lock()
+    kube = Kube(cfg)
+    t0 = time.time()
+    snaps = store.list()
+    if not snaps:
+        log("no snapshots to verify")
+        store.write_status("last_verify", {"result": FAIL, "error": "no snapshots", "finished": now_iso()})
+        return 1
+    targets = snaps if args.all else [args.snapshot or snaps[-1]]
+    overall = []
+    report = {}
+    for sid in targets:
+        snap = store.path(sid)
+        if not snap.is_dir():
+            raise SystemExit(f"unknown snapshot {sid}")
+        newest = sid == snaps[-1]
+        log(f"verify {sid}{' (newest)' if newest else ''}{' --deep' if args.deep else ''}")
+        checks = verify_snapshot(cfg, kube, snap, live=newest, deep=args.deep and newest)
+        for ch in checks:
+            ch.print()
+        res = worst([ch.result for ch in checks])
+        overall.append(res)
+        report[sid] = {"result": res, "checks": {ch.level: ch.result for ch in checks}}
+        log(f"  → {sid}: {res}")
+        if os.geteuid() == 0 or test:
+            vj = {"at": now_iso(), "mode": "deep" if args.deep and newest else "verify", "result": res,
+                  "checks": [ch.to_json() for ch in checks]}
+            write_json(store.status_dir / f"verify-{sid}.json", vj)
+            os.chmod(store.status_dir / f"verify-{sid}.json", 0o644)
+    for f in store.status_dir.glob("verify-*.json"):  # drop reports of pruned snapshots
+        if f.stem.removeprefix("verify-") not in snaps:
+            f.unlink()
+    result = worst(overall)
+    rec = {"result": result, "snapshots": report, "deep": bool(args.deep), "finished": now_iso(),
+           "duration_s": round(time.time() - t0, 1), "snapshot": targets[-1]}
+    store.write_status("last_deep_verify" if args.deep else "last_verify", rec)
+    os.close(lockfd)
+    log(f"VERIFY RESULT: {result}")
+    return 0 if result != FAIL else 1
+
+
+# ───────────────────────────── V0 selftest ─────────────────────────────
+
+def cmd_selftest(cfg, args):
+    test = args.test
+    if not test and os.geteuid() != 0:
+        raise SystemExit("selftest must run as root (or --test)")
+    store = Store(cfg, test)
+    lockfd = store.lock()
+    kube = Kube(cfg)
+    snaps = store.list()
+    if not snaps:
+        raise SystemExit("no snapshot to self-test against; run `k3s-backup run` first")
+    base = store.path(snaps[-1])
+    work = store.root / ".selftest"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    manifest = json.loads((base / "MANIFEST.json").read_text())
+    base_inv = manifest["inventory"]  # reference = what was live when the snapshot was taken
+    items = manifest["items"]
+    pg_dumps = sorted((r for r, m in items.items() if m["kind"] == "pg_dump"), key=lambda r: -items[r]["bytes"])
+    mysql_dumps = sorted((r for r, m in items.items() if m["kind"] == "mysql_dump"), key=lambda r: -items[r]["bytes"])
+    mongo_dumps = sorted((r for r, m in items.items() if m["kind"] == "mongo_dump"), key=lambda r: -items[r]["bytes"])
+    secrets_ = sorted(r for r, m in items.items() if m["kind"] == "k8s_secret" and "/infra/" in r) or \
+        sorted(r for r, m in items.items() if m["kind"] == "k8s_secret")
+    state_db = [r for r, m in items.items() if m["kind"] == "k3s_datastore"]
+    ca = [r for r, m in items.items() if m.get("immutable") and r.endswith(".crt")]
+
+    def flip(s, rel):
+        p = s / rel
+        b = bytearray(p.read_bytes())
+        b[len(b) // 2] ^= 0xFF
+        p.write_bytes(bytes(b))
+
+    def truncate(s, rel):
+        p = s / rel
+        b = p.read_bytes()
+        p.write_bytes(b[: len(b) // 2])
+
+    def drop_item(s, rel):
+        (s / rel).unlink()
+        m = json.loads((s / "MANIFEST.json").read_text())
+        m["items"].pop(rel, None)
+        db = Path(rel).name.split(".")[0]
+        for key in ("postgres", "mysql", "mongo"):
+            if db in m["inventory"].get(key, []) and rel.startswith(f"db/{key}/"):
+                m["inventory"][key].remove(db)
+        sec = rel.removeprefix("k3s/secrets/").removesuffix(".json")
+        if sec in m["inventory"].get("secrets", []):
+            m["inventory"]["secrets"].remove(sec)
+        write_json(s / "MANIFEST.json", m)
+
+    def strip_trailer(s, rel):
+        p = s / rel
+        lines = gzip.decompress(p.read_bytes()).splitlines(keepends=True)
+        p.write_bytes(gzip.compress(b"".join(lines[:-3])))
+
+    def alter_secret(s, rel):
+        p = s / rel
+        o = json.loads(p.read_text())
+        k = sorted(o["data"])[0]
+        o["data"][k] = base64.b64encode(b"tampered").decode()
+        write_json(p, o)
+
+    cases = [("control: untouched copy", None, None, None, PASS)]
+    if pg_dumps:
+        cases.append(("V2: flip one byte in " + pg_dumps[0], flip, pg_dumps[0], "V2", FAIL))
+        cases.append(("V3: truncate " + pg_dumps[0] + " (sums rewritten)", truncate, pg_dumps[0], "V3", FAIL))
+        cases.append(("V1: drop " + pg_dumps[-1] + " and hide it from the manifest", drop_item, pg_dumps[-1], "V1", FAIL))
+    if mysql_dumps:
+        cases.append(("V3: cut the end of " + mysql_dumps[0], strip_trailer, mysql_dumps[0], "V3", FAIL))
+    if mongo_dumps:
+        cases.append(("V3: truncate " + mongo_dumps[0], truncate, mongo_dumps[0], "V3", FAIL))
+    if secrets_:
+        cases.append(("V1: drop " + secrets_[0] + " and hide it from the manifest", drop_item, secrets_[0], "V1", FAIL))
+        cases.append(("V5: change a value in " + secrets_[0], alter_secret, secrets_[0], "V5", FAIL))
+    if state_db:
+        cases.append(("V3: truncate state.db", truncate, state_db[0], "V3", FAIL))
+    if ca:
+        cases.append(("V5: tamper with " + ca[0], flip, ca[0], "V5", FAIL))
+
+    results, ok = [], True
+    for i, (title, fn, rel, level, expect) in enumerate(cases):
+        s = work / f"case{i}"
+        shutil.copytree(base, s)
+        if os.geteuid() == 0:
+            os.chmod(s, 0o700)
+        if fn:
+            fn(s, rel)
+            if level != "V2":
+                write_sums(s)  # isolate: only the targeted check may catch it
+        checks = verify_snapshot(cfg, kube, s, live=True, live_ref=base_inv, strict=True)
+        if level == "V5" or fn is None:
+            checks.append(v5_live_match(cfg, kube, s, json.loads((s / "MANIFEST.json").read_text())))
+        got = {ch.level: ch.result for ch in checks}
+        if fn is None:
+            passed = all(RANK[r] < RANK[FAIL] for r in got.values())
+        else:
+            passed = got.get(level) == FAIL
+        ok &= passed
+        results.append({"case": title, "expected": f"{level or 'all'} {'FAIL' if fn else 'not FAIL'}",
+                        "got": got, "passed": passed})
+        log(f"  {'✔' if passed else '✘'} {title}: {got}")
+        shutil.rmtree(s)
+    shutil.rmtree(work, ignore_errors=True)
+    result = PASS if ok else FAIL
+    store.write_status("last_selftest", {"result": result, "snapshot": snaps[-1], "cases": results, "finished": now_iso()})
+    os.close(lockfd)
+    log(f"SELFTEST RESULT: {result} ({sum(r['passed'] for r in results)}/{len(results)} cases)")
+    return 0 if ok else 1
+
+
+# ───────────────────────────── status ─────────────────────────────
+
+def cmd_status(cfg, args):
+    store = Store(cfg)
+    st = store.read_status()
+    problems = []
+    now = dt.datetime.now(dt.timezone.utc)
+    last_ok = st.get("last_ok")
+    if not last_ok:
+        problems.append((FAIL, "no successful snapshot yet"))
+    else:
+        age = (now - parse_id(last_ok["snapshot"])).total_seconds() / 3600
+        if age > cfg["max_age_hours"]:
+            problems.append((FAIL, f"newest good snapshot {last_ok['snapshot']} is {age:.1f} h old"))
+    for key, label in (("last_run", "last run"), ("last_verify", "last verify"), ("last_deep_verify", "last deep verify"),
+                       ("last_selftest", "last selftest")):
+        r = st.get(key)
+        if r and r.get("result") == FAIL:
+            problems.append((FAIL, f"{label} FAILED ({r.get('finished')}): {r.get('error', '')}"))
+        elif r and r.get("result") == WARN:
+            problems.append((WARN, f"{label} WARN ({r.get('finished')})"))
+    deep = st.get("last_deep_verify")
+    if not deep:
+        problems.append((WARN, "no deep verify (restore test) yet"))
+    else:
+        age = (now - dt.datetime.fromisoformat(deep["finished"])).total_seconds() / 86400
+        if age > cfg["max_deep_age_days"]:
+            problems.append((WARN, f"last deep verify is {age:.1f} days old"))
+    if not st.get("last_selftest"):
+        problems.append((WARN, "selftest has never run"))
+    disk = st.get("disk", {})
+    if disk and disk.get("free_pct", 100) < cfg["min_free_pct"]:
+        problems.append((FAIL, f"backup disk only {disk['free_pct']}% free"))
+    result = worst([p[0] for p in problems]) if problems else PASS
+    out = {"result": result, "problems": [f"{r}: {m}" for r, m in problems], "last_ok": last_ok,
+           "snapshots": len(st.get("snapshots", [])), "disk": disk,
+           "last_run": {k: st.get("last_run", {}).get(k) for k in ("snapshot", "result", "duration_s", "bytes")},
+           "last_deep_verify": {k: (deep or {}).get(k) for k in ("finished", "result")}}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"k3s-backup status: {result}")
+        for p in out["problems"]:
+            print(f"  - {p}")
+        print(f"  snapshots: {out['snapshots']}, newest good: {(last_ok or {}).get('snapshot')}, disk free: {disk.get('free_pct')}%")
+    return {PASS: 0, WARN: 2, FAIL: 1}[result]
+
+
+# ───────────────────────────── main ─────────────────────────────
+
+def main():
+    prog = Path(sys.argv[0]).name
+    argv = sys.argv[1:]
+    if prog == "k3s-backup-verify" and (not argv or argv[0].startswith("-")):
+        argv = ["verify"] + argv
+    ap = argparse.ArgumentParser(prog="k3s-backup", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--config", default=str(CONFIG_PATH))
+    ap.add_argument("--root", help="override backup_root (testing)")
+    ap.add_argument("--test", action="store_true", help="unprivileged trial: no mount/root checks, skip root-only k3s files")
+    ap.add_argument("--version", action="version", version=VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("run")
+    v = sub.add_parser("verify")
+    g = v.add_mutually_exclusive_group()
+    g.add_argument("--snapshot")
+    g.add_argument("--all", action="store_true")
+    v.add_argument("--deep", action="store_true", help="also V4 restore test + V5 live credential match (newest snapshot)")
+    sub.add_parser("selftest")
+    s = sub.add_parser("status")
+    s.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    cfg = load_config(args.config)
+    if args.root:
+        cfg["backup_root"] = args.root
+    fn = {"run": cmd_run, "verify": cmd_verify, "selftest": cmd_selftest, "status": cmd_status}[args.cmd]
+    try:
+        sys.exit(fn(cfg, args))
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log(f"ERROR: {type(e).__name__}: {e}")
+        sys.exit(3)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,54 @@
+# /etc/k3s-backup/config.toml: overrides for k3s-backup. Every key is optional;
+# the values below are the built-in defaults. Edit, then the next run picks it up.
+
+backup_root   = "/mnt/storage/k3s-backup"
+require_mount = "/mnt/storage"     # refuse to run if this is not a separate mounted disk
+min_free_pct  = 20                 # refuse to write if the backup disk has less free space
+
+# Retention (only verified snapshots count; nothing is pruned after a failed run)
+keep_daily   = 14
+keep_weekly  = 8                   # newest snapshot of each ISO week
+keep_monthly = 6                   # newest snapshot of each month
+keep_failed  = 3                   # .failed-* snapshots kept for inspection
+
+# Freshness rules used by `k3s-backup status`
+max_age_hours     = 26
+max_deep_age_days = 8
+
+# V4 restore test: allowed row-count drift (the live DB keeps changing during a dump)
+row_tolerance_pct = 1.0
+row_tolerance_abs = 10
+
+kubectl        = ["/usr/local/bin/k3s", "kubectl"]
+k3s_bin        = "/usr/local/bin/k3s"
+caddy_bin      = "/usr/bin/caddy"
+k3s_server_dir = "/var/lib/rancher/k3s/server"
+caddyfile      = "/etc/caddy/Caddyfile"
+k3s_etc_files  = [
+  "/etc/rancher/k3s/config.yaml",
+  "/etc/rancher/k3s/k3s.yaml",
+  "/etc/rancher/k3s/registries.yaml",
+  "/etc/rancher/node/password",
+  "/etc/k3s-resolv.conf",
+]
+
+[postgres]
+namespace  = "infra"
+deployment = "pgvector"
+container  = "pgvector"
+
+[mysql]
+namespace  = "infra"
+deployment = "mysql"
+container  = "mysql"
+
+[mongo]
+namespace  = "infra"
+deployment = "mongo"
+container  = "mongo"
+
+[restore_test]
+namespace     = "backup-verify"    # created and deleted by every deep verify
+memory        = "1536Mi"
+cpu           = "1"
+ready_timeout = 240

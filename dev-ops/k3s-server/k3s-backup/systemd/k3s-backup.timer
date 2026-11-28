@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly k3s-backup (02:00, after the 01:00 ~/db-backups cron)
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

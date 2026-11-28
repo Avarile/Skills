@@ -1,0 +1,21 @@
+[Unit]
+Description=k3s-backup verify: V1-V3 on all snapshots, V4 restore test + V5 live credential match on the newest
+Documentation=file:///usr/local/share/doc/k3s-backup/README.md
+After=k3s.service network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/storage
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/k3s-backup verify --all --deep
+RuntimeDirectory=k3s-backup
+Environment=HOME=/run/k3s-backup
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=100%
+MemoryMax=2G
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+TimeoutStartSec=3h
