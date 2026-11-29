@@ -1,5 +1,7 @@
 # MacBook Pro — Local MinIO (S3-compatible object storage)
 
+> **⚠️ REMOVED 2026-11-29.** MinIO was uninstalled from this Mac and replaced by Garage. See [macOS-local-garage.md](macOS-local-garage.md) (§8 there records the removal). This document is kept for history only. None of the paths, ports or services below exist any more.
+
 - **Checked:** 2026-11-07 on the local MacBook Pro (macOS 13.7.8 Ventura, Darwin 22.6.0, Apple Silicon `arm64`)
 - **Install method:** built from source with Go 1.27.1 (`/usr/local/go/bin/go`), **not MacPorts**. §2 explains why.
 - **Scope:** whether MinIO can be installed with MacPorts, how it was actually installed, the launchd service, verification results, and how to operate, upgrade and remove it.

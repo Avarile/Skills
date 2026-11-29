@@ -14,7 +14,7 @@
 | pgvector | ❌ no port exists | **Built from source** against MacPorts PG18 → v**0.8.7**, enabled in the `postgres` database, verified working |
 | Redis 7.4 | ✅ `redis7` @7.4.11 (also `redis` @8.8.0, `valkey` @9.1.2) | **Installed and running** (v7.4.11, `localhost:6379`, starts at boot), `redis-cli ping` → `PONG` |
 
-Outstanding work: decide whether to keep Postgres.app, and whether to tighten `trust` authentication (§6). PostgreSQL (§4) and Redis (§5) are done. MinIO is documented separately in [macOS-local-minio.md](macOS-local-minio.md).
+Outstanding work: decide whether to keep Postgres.app, and whether to tighten `trust` authentication (§6). PostgreSQL (§4) and Redis (§5) are done. Local S3 object storage is Garage, documented separately in [macOS-local-garage.md](macOS-local-garage.md). It replaced MinIO on 2026-11-29; the old setup is in [macOS-local-minio.md](macOS-local-minio.md).
 
 ---
 
